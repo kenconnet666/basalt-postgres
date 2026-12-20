@@ -11,6 +11,7 @@ PostgreSQL 连接：TCP（std.io.net，阻塞或事件的 Io 都行）、启动�
 import std.core.collections.{List};
 import std.core.mem;
 import std.io;
+import std.db;
 import std.crypto.{random_bytes};
 import std.core.base64;
 import .protocol.{Writer, Reader, Message, frame, error_field};
@@ -44,6 +45,21 @@ pub const Result = struct {
 
     pub fn get(self: *const Result, row: usize, col: usize) ?[]const u8 {
         return self.cells.items[row * self.ncols + col];
+    }
+
+    /// 第 row 行按位置解码成 Row（std.db.decode：字段顺序就是列顺序；文本和字节的切片指着结果里的拷贝，到 deinit 前有效）
+    pub fn decode(self: *const Result, Row: type, row: usize) !Row {
+        const ref = RowRef{ .res = self, .row = row };
+        return db.decode(Row, &ref);
+    }
+};
+
+const RowRef = struct {
+    res: *const Result,
+    row: usize,
+
+    pub fn column(self: *const RowRef, T: type, i: i32) !T {
+        return db.parse_text(T, self.res.get(self.row, i as usize));
     }
 };
 
