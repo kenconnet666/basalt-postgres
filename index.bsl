@@ -1,5 +1,11 @@
 //*
-basalt-postgres：纯 basalt 实现线协议 v3，不用 libpq：StartupMessage、认证（明文 / md5 / SCRAM-SHA-256）、`SSLRequest` 后用 `std.tls` 升级；扩展查询协议（`Parse` / `Bind` / `Describe` / `Execute` / `Sync`）；预编译语句名由编译期的 SQL 哈希算好；多条语句流水线；二进制结果；`= ANY($1)` 的数组参数；连接池、`CancelRequest`、`COPY`、`LISTEN / NOTIFY`。
+basalt-postgres：纯 basalt 实现的 PostgreSQL 线协议 v3，不用 libpq。
+已做：StartupMessage、认证（明文、SCRAM-SHA-256）、简单查询、扩展查询协议的带参数查询（文本参数）、结果按位置解码成结构体（std.db.decode）。
+还没做：md5 认证、TLS（SSLRequest 后用 std.tls 升级）、预编译语句缓存、二进制结果、数组参数、连接池、CancelRequest、COPY、LISTEN / NOTIFY。
 
-骨架：接口和实现按 docs/plan.md 的顺序做。
+    var conn = try postgres.Conn.connect(a, io.blocking(), io.Address.localhost(5432), .{ .user = "u", .password = "p", .database = "d" });
+    var r = try conn.query_args("select name from users where id = $1", .{id});
+    const row = try r.decode(Row, 0);
 *//
+
+pub import .conn.{Conn, Options, Result};

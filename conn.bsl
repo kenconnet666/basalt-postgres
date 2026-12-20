@@ -275,6 +275,7 @@ pub const Conn = struct {
                 }
             } else if (m.kind == 'C') { // CommandComplete
                 var r = Reader{ .b = m.body };
+                if (res.tag.len != 0) mem.free(self.a, res.tag); // 多条语句：留最后一条的标签
                 res.tag = mem.dupe(self.a, u8, try r.cstr());
             } else if (m.kind == 'E') {
                 self.remember_error(m.body);
