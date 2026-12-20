@@ -1,6 +1,7 @@
 // 连真的 PostgreSQL（WSL 里的容器：127.0.0.1:55432，用户 / 密码 / 库都是 basalt；没有就跳过）。
 import std.core.testing;
 import std.io;
+import std.tls;
 
 fn open() ?Conn {
     return Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt" }) catch null;
@@ -67,4 +68,34 @@ test "参数里的坏东西不会变成 SQL" {
     var r = try c.query_args("select $1::text", .{"'; drop table x; --"});
     defer r.deinit();
     try #expect(r.get(0, 0).! == "'; drop table x; --");
+}
+
+// TLS：服务器是 WSL 里启用 SSL 的容器（127.0.0.1:55433，自签证书 tests/server.crt，只有公开的证书、没有私钥；没有这个容器就跳过）
+test "TLS：SSLRequest 升级、自签证书当根、查询" {
+    const crt = #embed_file("tests/server.crt");
+    var store = tls.RootStore.init(testing.allocator());
+    defer store.deinit();
+    _ = store.add_pem(crt);
+    const roots = store.roots();
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55433), .{ .user = "basalt", .password = "basalt", .database = "basalt", .tls = .{ .host = "localhost", .roots = &roots } }) catch |e| {
+        io.println($"skip: TLS server on 127.0.0.1:55433 not usable ({#error_name(e)})");
+        return;
+    };
+    defer c.close();
+    io.println("TLS connected");
+    var r = try c.query("select ssl from pg_stat_ssl where pid = pg_backend_pid()");
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "t");
+}
+
+test "TLS：证书不认识（根里没有它）时握手失败，不是悄悄降级" {
+    var store = tls.RootStore.init(testing.allocator());
+    defer store.deinit();
+    const roots = store.roots(); // 空的根
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55433), .{ .user = "basalt", .password = "basalt", .database = "basalt", .tls = .{ .host = "localhost", .roots = &roots } }) catch |e| {
+        io.println($"rejected as expected: {#error_name(e)}");
+        return;
+    };
+    c.close();
+    try #expect(false);
 }

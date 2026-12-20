@@ -11,6 +11,7 @@ PostgreSQL 连接：TCP（std.io.net，阻塞或事件的 Io 都行）、启动�
 import std.core.collections.{List};
 import std.core.mem;
 import std.io;
+import std.tls;
 import std.db;
 import std.core.fmt;
 import std.crypto.{random_bytes};
@@ -18,10 +19,18 @@ import std.core.base64;
 import .protocol.{Writer, Reader, Message, frame, error_field};
 import .scram.{Scram};
 
+/// TLS：连上先发 SSLRequest，服务器同意就握手（服务器不支持是 error.tls_unsupported）。
+/// host 是证书上的主机名（SNI 和主机名校验）；roots 不给就用系统的根证书，自签的服务器给一个装了它证书的 RootStore.roots()
+pub const TlsOptions = struct {
+    host: []const u8,
+    roots: ?*const tls.x509.Roots = null,
+};
+
 pub const Options = struct {
     user: []const u8,
     password: []const u8 = "",
     database: []const u8 = "",
+    tls: ?TlsOptions = null,
 };
 
 /// 简单查询的结果：全是文本；cells[行 * ncols + 列]，NULL 是 null
@@ -68,6 +77,9 @@ pub const Conn = struct {
     a: mem.Allocator,
     io: io.Io,
     sock: io.TcpStream,
+    // TLS 升级以后：套接字外面的字节流和 TLS 连接（放在堆上：Conn 是按值传的，TLS 连接里存着字节流的指针）
+    net: ?*io.Stream(io.TcpStream) = null,
+    secure: ?*tls.Conn = null,
     w: Writer,
     rbuf: List(u8), // 已收到还没切成消息的字节
     pid: u32 = 0,
@@ -80,16 +92,50 @@ pub const Conn = struct {
         const sock = try io.TcpStream.connect(stream_io, addr);
         var c = Conn{ .a = a, .io = stream_io, .sock = sock, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a) };
         errdefer c.close();
+        if (opts.tls) |t| try c.upgrade_tls(t);
         c.w.startup(opts.user, opts.database);
         try c.flush();
         try c.authenticate(opts);
         return c;
     }
 
+    // SSLRequest（8 字节：长度 8、代码 80877103）→ 服务器回一个字节：S 同意、N 不支持；同意就在套接字外面握手
+    fn upgrade_tls(self: *Conn, t: TlsOptions) !void {
+        const request = [_]u8{ 0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f };
+        try self.sock.write_all(self.io, &request);
+        var answer: [1]u8 = undefined;
+        const n = try self.sock.read(self.io, &answer);
+        if (n != 1 or answer[0] != 'S') return error.tls_unsupported;
+        const net = mem.create(self.a, io.Stream(io.TcpStream));
+        net.* = io.stream(self.sock, self.io);
+        self.net = net;
+        // 系统的根证书只在握手时要：握完就放
+        var store = tls.RootStore.init(self.a);
+        defer store.deinit();
+        var sys_roots: tls.x509.Roots = undefined;
+        if (t.roots == null) {
+            store = try tls.RootStore.system(self.a);
+            sys_roots = store.roots();
+        }
+        const roots = t.roots ?? &sys_roots;
+        const secure = mem.create(self.a, tls.Conn);
+        secure.* = tls.Conn.connect(self.a, net.reader(), net.writer(), .{ .host = t.host, .roots }) catch |e| {
+            mem.destroy(self.a, secure);
+            return e;
+        };
+        self.secure = secure;
+    }
+
     pub fn close(self: *Conn) void {
         self.w.clear();
         self.w.terminate();
         self.flush() catch {};
+        if (self.secure) |t| {
+            t.close();
+            t.deinit();
+            mem.destroy(self.a, t);
+        }
+        if (self.net) |n| mem.destroy(self.a, n);
         self.sock.close(self.io);
         self.w.deinit();
         self.rbuf.deinit();
@@ -97,7 +143,11 @@ pub const Conn = struct {
     }
 
     fn flush(self: *Conn) !void {
-        try self.sock.write_all(self.io, self.w.bytes());
+        if (self.secure) |t| {
+            try t.writer().write(self.w.bytes());
+        } else {
+            try self.sock.write_all(self.io, self.w.bytes());
+        }
         self.w.clear();
     }
 
@@ -117,7 +167,7 @@ pub const Conn = struct {
                 return m;
             }
             var tmp: [8192]u8 = undefined;
-            const n = try self.sock.read(self.io, &tmp);
+            const n = if (self.secure) |t| try t.reader().read(&tmp) else try self.sock.read(self.io, &tmp);
             if (n == 0) return error.connection_closed;
             self.rbuf.append_slice(tmp[0..n]);
         }
