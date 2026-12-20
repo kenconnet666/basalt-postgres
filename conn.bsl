@@ -1,5 +1,5 @@
 //*
-PostgreSQL 连接：TCP（std.io.net，阻塞或事件的 Io 都行）、启动、认证（明文、SCRAM-SHA-256；md5 以后）、简单查询。
+PostgreSQL 连接：TCP（std.io.net，阻塞或事件的 Io 都行）、启动、认证（明文、SCRAM-SHA-256；md5）、简单查询。
 参考：协议文档、rust-postgres 的 tokio-postgres/connect_raw.rs、pgx 的 pgconn。
 
     var c = try Conn.connect(a, io, io.Address.localhost(55432), .{ .user = "basalt", .password = "basalt", .database = "basalt" });
@@ -14,7 +14,7 @@ import std.io;
 import std.tls;
 import std.db;
 import std.core.fmt;
-import std.crypto.{random_bytes};
+import std.crypto.{random_bytes, Md5};
 import std.core.base64;
 import .protocol.{Writer, Reader, Message, frame, error_field};
 import .scram.{Scram};
@@ -188,6 +188,14 @@ pub const Conn = struct {
         if (error_field(body, 'M')) |m| self.last_message.append_slice(m);
     }
 
+    fn hex_lower(out: []u8, d: []const u8) void {
+        const digits = "0123456789abcdef";
+        for b, i in d, [0..) {
+            out[2 * i] = digits[b >> 4];
+            out[2 * i + 1] = digits[b & 15];
+        }
+    }
+
     fn authenticate(self: *Conn, opts: Options) !void {
         var scram: ?Scram = null;
         defer if (scram) |*s| s.deinit();
@@ -200,6 +208,25 @@ pub const Conn = struct {
                     if (kind == 0) { // AuthenticationOk：后面是参数、后端密钥、ReadyForQuery
                         try self.startup_tail();
                         return;
+                    } else if (kind == 5) { // md5：口令是 "md5" + hex(md5(hex(md5(密码 + 用户名)) + 盐))
+                        const salt = try r.take(4);
+                        var inner = Md5.init();
+                        inner.update(opts.password);
+                        inner.update(opts.user);
+                        var hex1: [32]u8 = undefined;
+                        const d1 = inner.final();
+                        hex_lower(&hex1, &d1);
+                        var outer = Md5.init();
+                        outer.update(&hex1);
+                        outer.update(salt);
+                        var msg: [35]u8 = undefined;
+                        msg[0] = 'm';
+                        msg[1] = 'd';
+                        msg[2] = '5';
+                        const d2 = outer.final();
+                        hex_lower(msg[3..35], &d2);
+                        self.w.password(&msg);
+                        try self.flush();
                     } else if (kind == 3) { // 明文
                         self.w.password(opts.password);
                         try self.flush();

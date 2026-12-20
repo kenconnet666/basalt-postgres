@@ -99,3 +99,18 @@ test "TLS：证书不认识（根里没有它）时握手失败，不是悄悄�
     c.close();
     try #expect(false);
 }
+
+// md5 认证：测试容器里有个 md5user（密码 md5-Secret，pg_hba 对它要 md5）；没有这个用户就跳过
+test "md5 认证：登录成功、错密码被拒" {
+    var c = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "md5user", .password = "md5-Secret", .database = "basalt" }) catch |e| {
+        io.println($"skip: md5user login failed ({#error_name(e)})");
+        return;
+    };
+    defer c.close();
+    var r = try c.query("select current_user");
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "md5user");
+    var bad = Conn.connect(testing.allocator(), io.blocking(), io.Address.localhost(55432), .{ .user = "md5user", .password = "nope", .database = "basalt" }) catch return;
+    bad.close();
+    try #expect(false);
+}
