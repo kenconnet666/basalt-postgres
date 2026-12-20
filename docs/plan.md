@@ -2,7 +2,8 @@
 
 | 步 | 内容 | 状态 |
 |---|---|---|
-| 1 | 连接、执行一条没有结果的语句（`exec`） | ⬜ |
+| 0 | 线协议编解码（`protocol.bsl`：Writer / Reader / frame / error_field）、SCRAM-SHA-256 客户端（`scram.bsl`，RFC 7677 的例子字节对） | ✅（2026-12-20） |
+| 1 | 连接、启动、认证（明文、SCRAM）、简单查询（`conn.bsl`；对 WSL 里的 PostgreSQL 19 实测：`select`、NULL、SQLSTATE 42P01）；md5 认证、TLS（`SSLRequest`）、`exec` 还没做 | 🟡 |
 | 2 | 查询、按位置解码一行（类型映射的默认规则，design.md 第 2 节） | ⬜ |
 | 3 | 预编译语句和缓存、参数绑定 | ⬜ |
 | 4 | 事务（`begin` / `commit` / `rollback`，`defer` / `errdefer` 的写法） | ⬜ |
