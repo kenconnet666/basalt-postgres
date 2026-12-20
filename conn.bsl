@@ -12,6 +12,7 @@ import std.core.collections.{List};
 import std.core.mem;
 import std.io;
 import std.db;
+import std.core.fmt;
 import std.crypto.{random_bytes};
 import std.core.base64;
 import .protocol.{Writer, Reader, Message, frame, error_field};
@@ -202,6 +203,54 @@ pub const Conn = struct {
     pub fn query(self: *Conn, sql: []const u8) !Result {
         self.w.query(sql);
         try self.flush();
+        return self.collect();
+    }
+
+    /// 扩展查询协议、带参数（$1、$2…）：参数和结果都按文本传（text 格式，服务器按列类型转）；
+    /// params 里 null 是 NULL。一条 Parse / Bind / Describe / Execute / Sync 流水线一次发出去。
+    pub fn query_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Result {
+        self.w.parse("", sql, &.{});
+        const at = self.w.bind_begin("", "", &.{0}, params.len as u16);
+        for p in params {
+            if (p) |v| self.w.param(v) else self.w.param_null();
+        }
+        self.w.bind_end(at, 0);
+        self.w.describe('P', "");
+        self.w.execute("", 0);
+        self.w.sync();
+        try self.flush();
+        return self.collect();
+    }
+
+    /// query_params 的方便写法：args 是元组，每个值按类型转成文本（整数、浮点、bool、文本 / 字节、?T）
+    pub fn query_args(self: *Conn, sql: []const u8, args: $A) !Result {
+        var texts = List(?[]const u8).init(self.a);
+        defer {
+            for t in texts.items { if (t) |v| mem.free(self.a, v); }
+            texts.deinit();
+        }
+        for f in #fields(A) {
+            texts.push(self.param_text(#field(args, f.name)));
+        }
+        return self.query_params(sql, texts.items);
+    }
+
+    // 一个参数的文本（拷一份，调用的人放）；null 是 NULL
+    fn param_text(self: *Conn, v: $T) ?[]const u8 {
+        if (#type_kind(T) == .optional) {
+            if (v) |x| return self.param_text(x);
+            return null;
+        } else if (#type_kind(T) == .bool) {
+            return mem.dupe(self.a, u8, if (v) "t" else "f");
+        } else if (#type_kind(T) == .int or #type_kind(T) == .float) {
+            return fmt.alloc_print(self.a, $"{v}");
+        } else {
+            return mem.dupe(self.a, u8, v);
+        }
+    }
+
+    // 收一个查询的全部回复，直到 ReadyForQuery
+    fn collect(self: *Conn) !Result {
         var res = Result{ .a = self.a, .names = List([]const u8).init(self.a), .cells = List(?[]const u8).init(self.a) };
         errdefer res.deinit();
         var failed = false;
@@ -212,6 +261,7 @@ pub const Conn = struct {
                 const n = try r.int16();
                 res.ncols = n as usize;
                 for i in [0..n) {
+                    _ = i;
                     const name = try r.cstr();
                     _ = try r.take(18); // 表 oid、列号、类型 oid、长度、修饰、格式
                     res.names.push(mem.dupe(self.a, u8, name));
@@ -220,6 +270,7 @@ pub const Conn = struct {
                 var r = Reader{ .b = m.body };
                 const n = try r.int16();
                 for i in [0..n) {
+                    _ = i;
                     if (try r.value()) |v| res.cells.push(mem.dupe(self.a, u8, v)) else res.cells.push(null);
                 }
             } else if (m.kind == 'C') { // CommandComplete

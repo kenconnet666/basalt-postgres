@@ -49,3 +49,22 @@ test "解码成结构体" {
     const row = try r.decode(Row, 0);
     try #expect(row.name == "ada" and row.age == 36 and row.score == null and row.ok);
 }
+
+test "带参数的查询（扩展协议）" {
+    var c = open() ?? return;
+    defer c.close();
+    const none: ?i32 = null;
+    var r = try c.query_args("select $1::int8 + $2::int8 as sum, $3::text as s, $4::int4 as n, $5::bool as b", .{ 40 as i64, 2 as i64, "it's", none, true });
+    defer r.deinit();
+    const Row = struct { sum: i64, s: []const u8, n: ?i32, b: bool };
+    const row = try r.decode(Row, 0);
+    try #expect(row.sum == 42 and row.s == "it's" and row.n == null and row.b);
+}
+
+test "参数里的坏东西不会变成 SQL" {
+    var c = open() ?? return;
+    defer c.close();
+    var r = try c.query_args("select $1::text", .{"'; drop table x; --"});
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "'; drop table x; --");
+}
