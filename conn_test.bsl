@@ -20,6 +20,19 @@ test "简单查询" {
     try #expect(r.names.items[1] == "s");
 }
 
+test "ping 和连接串：空查询回 ReadyForQuery，connect_url 查 localhost 连上" {
+    var c = open() ?? return;
+    defer c.close();
+    try c.ping();
+    try c.ping();
+    var u = connect_url(testing.allocator(), io.blocking(), "postgres://basalt:basalt@localhost:55432/basalt?statement_cache=4") catch return;
+    defer u.close();
+    try u.ping();
+    var r = try u.query("select current_database()");
+    defer r.deinit();
+    try #expect(r.get(0, 0).! == "basalt");
+}
+
 test "服务器的错误" {
     var c = open() ?? return;
     defer c.close();

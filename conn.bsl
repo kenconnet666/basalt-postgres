@@ -299,6 +299,13 @@ pub const Conn = struct {
     }
 
     /// 简单查询（文本结果）；多条语句只收最后一条的结果
+    /// 连接还活着没有：发一条空的简单查询（服务器回 EmptyQueryResponse、ReadyForQuery；PG 没有专门的 ping 消息，pgx 也这么做）。
+    /// 池在借出前、空闲久了以后用它查；断了的是读写的错误
+    pub fn ping(self: *Conn) !void {
+        var r = try self.query("");
+        r.deinit();
+    }
+
     pub fn query(self: *Conn, sql: []const u8) !Result {
         self.w.query(sql);
         try self.flush();
