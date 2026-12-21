@@ -1,5 +1,8 @@
 # basalt-postgres
 
+> **已并进 [basalt-sql-drive](https://github.com/kenconnet666/basalt-sql-drive)**（2026-12-21：三个驱动和统一抽象 sql 在一个仓库，这里的历史也在那边的 `postgres/` 目录）。本仓库归档、不再更新。
+
+
 PostgreSQL driver for the basalt language: the v3 wire protocol implemented in basalt (no libpq), TLS, SCRAM-SHA-256, extended query protocol with statement cache and pipelining, binary results.
 
 > 状态：骨架（2026-12-20 建仓）。设计见 [docs/design.md](docs/design.md)，进度见 [docs/plan.md](docs/plan.md)。
