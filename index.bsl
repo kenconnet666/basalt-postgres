@@ -11,3 +11,5 @@ TLS：`Options.tls = .{ .host = …, .roots = … }`（SSLRequest 后用 std.tls
 *//
 
 pub import .conn.{Conn, Options, TlsOptions, Result};
+pub import .tx.{Tx, Isolation};
+pub import .tx.begin;
