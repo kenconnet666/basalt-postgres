@@ -31,7 +31,11 @@ pub const Options = struct {
     password: []const u8 = "",
     database: []const u8 = "",
     tls: ?TlsOptions = null,
+    statement_cache: u32 = 64, // 带参数的查询缓存多少条命名的预备语句（同样的 SQL 文本只 Parse 一次）；0 是不缓存（每次用未命名的）
 };
+
+// 缓存里的一条预备语句：SQL 文本是键，服务器里的名字是 s0、s1 …（每次新建都换新名字，旧的 Close 了再用不会撞）
+const Cached = struct { sql: []u8, name: []u8, used: u64 };
 
 /// 简单查询的结果：全是文本；cells[行 * ncols + 列]，NULL 是 null
 pub const Result = struct {
@@ -93,10 +97,15 @@ pub const Conn = struct {
     // 最近一条 ErrorResponse 的 SQLSTATE 和说明（出错时看）
     last_code: [5]u8 = undefined,
     last_message: List(u8),
+    cache: List(Cached),
+    cache_max: usize = 0,
+    cache_clock: u64 = 0,
+    cache_seq: u64 = 0,
+    to_close: List([]u8), // 缓存里淘汰的、出错的语句名：下一条带参数的查询顺带发 Close
 
     pub fn connect(a: mem.Allocator, stream_io: io.Io, addr: io.Address, opts: Options) !Conn {
         const sock = try io.TcpStream.connect(stream_io, addr);
-        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a) };
+        var c = Conn{ .a = a, .io = stream_io, .sock = sock, .w = Writer.init(a), .rbuf = List(u8).init(a), .last_message = List(u8).init(a), .cache = List(Cached).init(a), .to_close = List([]u8).init(a), .cache_max = opts.statement_cache as usize };
         errdefer c.close();
         if (opts.tls) |t| try c.upgrade_tls(t);
         c.w.startup(opts.user, opts.database);
@@ -146,6 +155,13 @@ pub const Conn = struct {
         self.w.deinit();
         self.rbuf.deinit();
         self.last_message.deinit();
+        for e in self.cache.items {
+            mem.free(self.a, e.sql);
+            mem.free(self.a, e.name);
+        }
+        self.cache.deinit();
+        for n in self.to_close.items { mem.free(self.a, n); }
+        self.to_close.deinit();
     }
 
     fn flush(self: *Conn) !void {
@@ -292,8 +308,36 @@ pub const Conn = struct {
     /// 扩展查询协议、带参数（$1、$2…）：参数和结果都按文本传（text 格式，服务器按列类型转）；
     /// params 里 null 是 NULL。一条 Parse / Bind / Describe / Execute / Sync 流水线一次发出去。
     pub fn query_params(self: *Conn, sql: []const u8, params: []const ?[]const u8) !Result {
-        self.w.parse("", sql, &.{});
-        const at = self.w.bind_begin("", "", &.{0}, params.len as u16);
+        // 语句缓存：命中就只发 Bind（不再 Parse）；没命中先 Parse 成一个新名字的预备语句并记下
+        var name: []const u8 = "";
+        var cached: ?usize = null;
+        var parsed = false;
+        for n in self.to_close.items {
+            self.w.close('S', n);
+            mem.free(self.a, n);
+        }
+        self.to_close.clear();
+        if (self.cache_max > 0) {
+            self.cache_clock += 1;
+            for e, i in self.cache.items, [0..) {
+                if (e.sql == sql) {
+                    cached = i;
+                    break;
+                }
+            }
+            if (cached == null) {
+                if (self.cache.items.len >= self.cache_max) self.evict();
+                self.cache_seq += 1;
+                self.cache.push(.{ .sql = mem.dupe(self.a, u8, sql), .name = fmt.alloc_print(self.a, $"s{self.cache_seq}"), .used = self.cache_clock });
+                cached = self.cache.items.len - 1;
+                parsed = true;
+            }
+            const e = &self.cache.items[cached.!];
+            e.used = self.cache_clock;
+            name = e.name;
+        }
+        if (parsed or cached == null) self.w.parse(name, sql, &.{});
+        const at = self.w.bind_begin("", name, &.{0}, params.len as u16);
         for p in params {
             if (p) |v| self.w.param(v) else self.w.param_null();
         }
@@ -302,7 +346,26 @@ pub const Conn = struct {
         self.w.execute("", 0);
         self.w.sync();
         try self.flush();
-        return self.collect();
+        const res = self.collect() catch |e| {
+            if (cached) |i| self.forget(i); // 出错的语句不再信（Parse 没成、表结构变了、服务器重启过……）：下次重新 Parse
+            return e;
+        };
+        return res;
+    }
+
+    // 淘汰最久没用的一条：名字排进 to_close，下一条查询顺带 Close
+    fn evict(self: *Conn) void {
+        var oldest: usize = 0;
+        for e, i in self.cache.items, [0..) {
+            if (e.used < self.cache.items[oldest].used) oldest = i;
+        }
+        self.forget(oldest);
+    }
+
+    fn forget(self: *Conn, i: usize) void {
+        const e = self.cache.swap_remove(i);
+        mem.free(self.a, e.sql);
+        self.to_close.push(e.name);
     }
 
     /// query_params 的方便写法：args 是元组，每个值按类型转成文本（整数、浮点、bool、文本 / 字节、?T）
